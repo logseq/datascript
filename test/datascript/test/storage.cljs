@@ -7,6 +7,7 @@
    [datascript.core :as d]
    [datascript.db :as db]
    [datascript.storage :as storage]
+   [me.tonsky.persistent-sorted-set :as pss]
    #_[datascript.test.core :as tdc]))
 
 (defrecord Storage [*disk *reads *writes *deletes]
@@ -55,6 +56,31 @@
   (d/db-with
    (d/empty-db nil (merge {:branching-factor 32, :ref-type :strong} opts))
    (map #(vector :db/add % :str (str %)) (range 1 1001))))
+
+(deftest mixed-avet-roundtrip
+  (let [storage (make-storage)
+        values [9 "m" (js/Date. 1)]
+        ids (range 1 385)
+        value #(nth values (mod (dec %) 3))
+        facts (mapv #(d/datom % :x (value %)) ids)
+        db (d/init-db facts {:x {:db/index true}})
+        ;; Native comparisons allow 9 < "m" < #inst 1ms < 9. Preserve that
+        ;; physical sequence across pages rather than sorting it in CLJS.
+        avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))]
+    (d/store (assoc db :avet avet) storage)
+    (let [before (d/restore storage)
+          order (mapv :e (d/datoms before :avet :x))]
+      (doseq [v values]
+        (let [expected (filter #(= v (value %)) ids)]
+          (is (= expected (map :e (d/datoms before :avet :x v))))
+          (is (= (set expected)
+                 (set (d/q '[:find [?e ...] :in $ ?v :where [?e :x ?v]] before v))))))
+      (let [after (d/db-with before (for [e ids :when (even? e)]
+                                      [:db/retract e :x (value e)]))]
+        (is (= (range 5 385 6) (map :e (d/datoms after :avet :x "m"))))
+        (is (= (range 2 385 3) (map :e (d/datoms before :avet :x "m"))))
+        (d/store after storage)
+        (is (= (filter odd? order) (map :e (d/datoms (d/restore storage) :avet :x))))))))
 
 (deftest test-basics
   (testing "empty db"
