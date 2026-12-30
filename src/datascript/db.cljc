@@ -648,6 +648,70 @@
 
 ;; ----------------------------------------------------------------------------
 
+#?(:cljs
+   (do
+     ;; Restored AVET pages may use another runtime's value order. Attribute
+     ;; boundaries are still reliable. Keep derived state off the stored tree
+     ;; and share immutable entries only between related snapshots.
+     (defonce ^:private avet-orders (js/WeakMap.))
+
+     (defn- attr-datoms [avet a]
+       (set/slice avet (datom e0 a nil tx0) (datom emax a nil txmax)))
+
+     (defn- lookup-avet [db avet a]
+       (if-let [orders (.get avet-orders avet)]
+         (if (or (contains? (get orders a) :lookup) (contains? (-attrs-by db :db.type/ref) a))
+           (or (:lookup (get orders a)) avet)
+           (let [datoms (attr-datoms avet a)
+                 ;; Even a single surviving type can be out of order after retractions.
+                 lookup (loop [prev (first datoms), more (next datoms)]
+                          (when-let [d (first more)]
+                            (if (pos? (cmp-datoms-avet-quick prev d))
+                              (set/from-sequential cmp-datoms-avet datoms)
+                              (recur d (next more)))))]
+             (.set avet-orders avet (assoc-in orders [a :lookup] lookup))
+             (or lookup avet)))
+         avet))
+
+     ;; Removal preserves relative order even when pages split or coalesce.
+     ;; Compute positions only if binary search actually misses a known fact.
+     (defn- physical-cmp [a positions]
+       (fn [^Datom x ^Datom y]
+         (if (and (= a (.-a x)) (= a (.-a y))
+                  (contains? positions x) (contains? positions y))
+           (- (get positions x) (get positions y))
+           (cmp-datoms-avet-quick x y))))
+
+     (defn- edit-avet [avet ^Datom d add?]
+       (let [edit (if add? set/conj set/disj)]
+         (if-let [orders (.get avet-orders avet)]
+           (let [a (.-a d)
+                 {:keys [lookup positions]} (get orders a)
+                 cmp (if (and positions (not add?))
+                       (physical-cmp a positions)
+                       cmp-datoms-avet-quick)
+                 result (edit avet d cmp)
+                 missed? (and (not add?) (identical? result avet))
+                 ranks (when-not add?
+                         (if missed? (zipmap (attr-datoms avet a) (range)) positions))
+                 next-avet (if missed? (set/disj avet d (physical-cmp a ranks)) result)
+                 orders (cond-> orders
+                          lookup (assoc-in [a :lookup] (edit lookup d cmp-datoms-avet-quick))
+                          ranks (assoc-in [a :positions] (dissoc ranks d))
+                          (and positions add?) (update a dissoc :positions))]
+             (.set avet-orders next-avet orders)
+             next-avet)
+           (edit avet d cmp-datoms-avet-quick))))))
+
+(defn- exact-avet [db avet a]
+  #?(:cljs (lookup-avet db avet a)
+     :clj avet))
+
+(defn- exact-index [db index c0 c1]
+  (if (and (= index :avet) (some? c0) (some? c1))
+    (exact-avet db (:avet db) c0)
+    (get db index)))
+
 (defn db-transient [db]
   (-> db
     (update :eavt transient)
@@ -734,13 +798,13 @@
            (->Eduction (filter (fn [^Datom d] (= tx (datom-tx d))))))
          (set/slice eavt (datom e nil nil tx0) (datom e nil nil txmax))       ;; e _ _ _
          (if (indexing? db a)                                                 ;; _ a v tx
-           (->> (set/slice avet (datom e0 a v tx0) (datom emax a v txmax))
+           (->> (set/slice (exact-avet db avet a) (datom e0 a v tx0) (datom emax a v txmax))
              (->Eduction (filter (fn [^Datom d] (= tx (datom-tx d))))))
            (->> (set/slice aevt (datom e0 a nil tx0) (datom emax a nil txmax))
              (->Eduction (filter (fn [^Datom d] (and (pred (.-v d))
                                                   (= tx (datom-tx d))))))))
          (if (indexing? db a)                                                 ;; _ a v _
-           (set/slice avet (datom e0 a v tx0) (datom emax a v txmax))
+           (set/slice (exact-avet db avet a) (datom e0 a v tx0) (datom emax a v txmax))
            (->> (set/slice aevt (datom e0 a nil tx0) (datom emax a nil txmax))
              (->Eduction (filter (fn [^Datom d] (pred (.-v d)))))))
          (->> (set/slice aevt (datom e0 a nil tx0) (datom emax a nil txmax))  ;; _ a _ tx
@@ -755,7 +819,7 @@
   IIndexAccess
   (-datoms [db index c0 c1 c2 c3]
            (validate-indexed db index c0 c1 c2 c3)
-           (set/slice (get db index)
+           (set/slice (exact-index db index c0 c1)
                       (components->pattern db index c0 c1 c2 c3 e0 tx0)
                       (components->pattern db index c0 c1 c2 c3 emax txmax)))
 
@@ -774,7 +838,9 @@
   (-index-range [db attr start end]
                 (validate-indexed db :avet attr nil nil nil)
                 (validate-attr attr (list '-index-range 'db attr start end))
-                (set/slice (.-avet db)
+                (set/slice (if (and (some? start) (= start end))
+                             (exact-avet db (.-avet db) attr)
+                             (.-avet db))
                            (resolve-datom db nil attr start nil e0 tx0)
                            (resolve-datom db nil attr end nil emax txmax)))
 
@@ -1043,6 +1109,7 @@
        :hash          (atom 0)})))
 
 (defn+ ^DB restore-db [{:keys [schema eavt aevt avet max-eid max-tx] :as keys}]
+  #?(:cljs (.set avet-orders avet {}))
   (map->DB
     {:schema        schema
      :rschema       (or (:rschema keys)
@@ -1149,7 +1216,7 @@
 
 (defn find-datom [db index c0 c1 c2 c3]
   (validate-indexed db index c0 c1 c2 c3)
-  (let [set     (get db index)
+  (let [set     (exact-index db index c0 c1)
         cmp     #?(:clj (.comparator ^clojure.lang.Sorted set) :cljs (.-comparator set))
         from    (components->pattern db index c0 c1 c2 c3 e0 tx0)
         to      (components->pattern db index c0 c1 c2 c3 emax txmax)
@@ -1483,7 +1550,8 @@
       (cond-> db
         true      (update :eavt set/conj datom cmp-datoms-eavt-quick)
         true      (update :aevt set/conj datom cmp-datoms-aevt-quick)
-        indexing? (update :avet set/conj datom cmp-datoms-avet-quick)
+        indexing? #?(:cljs (update :avet edit-avet datom true)
+                     :clj  (update :avet set/conj datom cmp-datoms-avet-quick))
         true      (advance-max-eid (.-e datom))
         true      (assoc :hash (atom 0))
         schema?   (-> (update-schema datom)
@@ -1492,7 +1560,8 @@
         (cond-> db
           true      (update :eavt set/disj removing cmp-datoms-eavt-quick)
           true      (update :aevt set/disj removing cmp-datoms-aevt-quick)
-          indexing? (update :avet set/disj removing cmp-datoms-avet-quick)
+          indexing? #?(:cljs (update :avet edit-avet removing false)
+                       :clj  (update :avet set/disj removing cmp-datoms-avet-quick))
           true      (assoc :hash (atom 0))
           schema?   (-> (remove-schema datom) update-rschema))
         db))))

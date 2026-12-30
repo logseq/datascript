@@ -7,6 +7,7 @@
    [datascript.core :as d]
    [datascript.db :as db]
    [datascript.storage :as storage]
+   [me.tonsky.persistent-sorted-set :as pss]
    #_[datascript.test.core :as tdc]))
 
 (defrecord Storage [*disk *reads *writes *deletes]
@@ -55,6 +56,47 @@
   (d/db-with
    (d/empty-db nil (merge {:branching-factor 32, :ref-type :strong} opts))
    (map #(vector :db/add % :str (str %)) (range 1 1001))))
+
+(deftest mixed-avet-roundtrip
+  (doseq [n [3 6 33 384]]
+    (let [storage (make-storage)
+          values [9 "m" (js/Date. 1)]
+          ids (range 1 (inc n))
+          value #(nth values (mod (dec %) 3))
+          facts (mapv #(d/datom % :x (value %)) ids)
+          db (d/init-db facts {:x {:db/index true}})
+          ;; Native comparisons allow 9 < "m" < #inst 1ms < 9. Preserve that
+          ;; physical sequence across pages rather than sorting it in CLJS.
+          avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))
+          reopen (fn [db] (d/store db storage) (d/restore storage))
+          before (reopen (assoc db :avet avet))
+          survivors (filter odd? ids)]
+      (doseq [v values]
+        (let [expected (filter #(= v (value %)) ids)]
+          (is (= expected (map :e (d/datoms before :avet :x v))))
+          (is (= (set expected)
+                 (set (d/q '[:find [?e ...] :in $ ?v :where [?e :x ?v]] before v))))))
+      (let [after (d/db-with before (for [e ids :when (even? e)]
+                                      [:db/retract e :x (value e)]))
+            reopened (reopen after)
+            added (reopen (d/db-with reopened [[:db/add 2 :x "m"]]))
+            removed (reopen (d/db-with added [[:db/retract 2 :x]]))]
+        (is (= (range 5 (inc n) 6) (map :e (d/datoms after :avet :x "m"))))
+        (is (= (range 2 (inc n) 3) (map :e (d/datoms before :avet :x "m"))))
+        (is (= survivors (map :e (d/datoms reopened :avet :x))))
+        (is (= (cons 2 (range 5 (inc n) 6)) (map :e (d/datoms added :avet :x "m"))))
+        (is (= survivors (map :e (d/datoms removed :avet :x))))))))
+
+(deftest single-type-survivors
+  (let [storage (make-storage)
+        facts (mapv #(d/datom %1 :x %2) (range 1 5) [9 "m" (js/Date. 1) 2])
+        db (d/init-db facts {:x {:db/index true}})
+        avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))]
+    (d/store (assoc db :avet avet) storage)
+    (d/store (d/db-with (d/restore storage) [[:db/retract 2 :x] [:db/retract 3 :x]]) storage)
+    (let [reopened (d/restore storage)]
+      (is (= [9 2] (map :v (d/datoms reopened :avet :x))))
+      (is (= [4] (map :e (d/datoms reopened :avet :x 2)))))))
 
 (deftest test-basics
   (testing "empty db"
