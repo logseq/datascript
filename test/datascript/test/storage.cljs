@@ -58,29 +58,34 @@
    (map #(vector :db/add % :str (str %)) (range 1 1001))))
 
 (deftest mixed-avet-roundtrip
-  (let [storage (make-storage)
-        values [9 "m" (js/Date. 1)]
-        ids (range 1 385)
-        value #(nth values (mod (dec %) 3))
-        facts (mapv #(d/datom % :x (value %)) ids)
-        db (d/init-db facts {:x {:db/index true}})
-        ;; Native comparisons allow 9 < "m" < #inst 1ms < 9. Preserve that
-        ;; physical sequence across pages rather than sorting it in CLJS.
-        avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))]
-    (d/store (assoc db :avet avet) storage)
-    (let [before (d/restore storage)
-          order (mapv :e (d/datoms before :avet :x))]
+  (doseq [n [3 6 33 384]]
+    (let [storage (make-storage)
+          values [9 "m" (js/Date. 1)]
+          ids (range 1 (inc n))
+          value #(nth values (mod (dec %) 3))
+          facts (mapv #(d/datom % :x (value %)) ids)
+          db (d/init-db facts {:x {:db/index true}})
+          ;; Native comparisons allow 9 < "m" < #inst 1ms < 9. Preserve that
+          ;; physical sequence across pages rather than sorting it in CLJS.
+          avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))
+          reopen (fn [db] (d/store db storage) (d/restore storage))
+          before (reopen (assoc db :avet avet))
+          survivors (filter odd? ids)]
       (doseq [v values]
         (let [expected (filter #(= v (value %)) ids)]
           (is (= expected (map :e (d/datoms before :avet :x v))))
           (is (= (set expected)
                  (set (d/q '[:find [?e ...] :in $ ?v :where [?e :x ?v]] before v))))))
       (let [after (d/db-with before (for [e ids :when (even? e)]
-                                      [:db/retract e :x (value e)]))]
-        (is (= (range 5 385 6) (map :e (d/datoms after :avet :x "m"))))
-        (is (= (range 2 385 3) (map :e (d/datoms before :avet :x "m"))))
-        (d/store after storage)
-        (is (= (filter odd? order) (map :e (d/datoms (d/restore storage) :avet :x))))))))
+                                      [:db/retract e :x (value e)]))
+            reopened (reopen after)
+            added (reopen (d/db-with reopened [[:db/add 2 :x "m"]]))
+            removed (reopen (d/db-with added [[:db/retract 2 :x]]))]
+        (is (= (range 5 (inc n) 6) (map :e (d/datoms after :avet :x "m"))))
+        (is (= (range 2 (inc n) 3) (map :e (d/datoms before :avet :x "m"))))
+        (is (= survivors (map :e (d/datoms reopened :avet :x))))
+        (is (= (cons 2 (range 5 (inc n) 6)) (map :e (d/datoms added :avet :x "m"))))
+        (is (= survivors (map :e (d/datoms removed :avet :x))))))))
 
 (deftest test-basics
   (testing "empty db"
