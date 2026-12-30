@@ -87,6 +87,17 @@
         (is (= (cons 2 (range 5 (inc n) 6)) (map :e (d/datoms added :avet :x "m"))))
         (is (= survivors (map :e (d/datoms removed :avet :x))))))))
 
+(deftest single-type-survivors
+  (let [storage (make-storage)
+        facts (mapv #(d/datom %1 :x %2) (range 1 5) [9 "m" (js/Date. 1) 2])
+        db (d/init-db facts {:x {:db/index true}})
+        avet (pss/from-sorted-array db/cmp-datoms-avet (to-array facts))]
+    (d/store (assoc db :avet avet) storage)
+    (d/store (d/db-with (d/restore storage) [[:db/retract 2 :x] [:db/retract 3 :x]]) storage)
+    (let [reopened (d/restore storage)]
+      (is (= [9 2] (map :v (d/datoms reopened :avet :x))))
+      (is (= [4] (map :e (d/datoms reopened :avet :x 2)))))))
+
 (deftest test-basics
   (testing "empty db"
     (let [db      (d/empty-db)

@@ -663,9 +663,12 @@
          (if (or (contains? (get orders a) :lookup) (contains? (-attrs-by db :db.type/ref) a))
            (or (:lookup (get orders a)) avet)
            (let [datoms (attr-datoms avet a)
-                 v      (:v (first datoms))
-                 mixed? (some (fn [^Datom d] (not (class-identical? v (.-v d)))) datoms)
-                 lookup (when mixed? (set/from-sequential cmp-datoms-avet datoms))]
+                 ;; Even a single surviving type can be out of order after retractions.
+                 lookup (loop [prev (first datoms), more (next datoms)]
+                          (when-let [d (first more)]
+                            (if (pos? (cmp-datoms-avet-quick prev d))
+                              (set/from-sequential cmp-datoms-avet datoms)
+                              (recur d (next more)))))]
              (.set avet-orders avet (assoc-in orders [a :lookup] lookup))
              (or lookup avet)))
          avet))
